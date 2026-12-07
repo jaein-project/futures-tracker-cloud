@@ -12,6 +12,7 @@ GitHub Actions 전용: incoming/ 폴더에 올라온 경제발표 파일을 자�
 import sys
 import re
 import time
+import pytz
 import pandas as pd
 from datetime import datetime
 from bs4 import BeautifulSoup
@@ -288,6 +289,100 @@ def main():
             time.sleep(2)
 
     print(f"   ✅ {added}건 추가됨 (기존 데이터 보존)")
+
+    # 2026-12-08 추가 (재인님 요청): 새 데이터가 맨 아래(12/31 뒤)에 붙어서 날짜 순서가 섞이던 문제
+    # → 업로드가 끝나면 바로 날짜·시간 순 정렬 + 이번 달 이전 행 숨기기까지 자동으로 처리.
+    # (구글시트의 📅 경제발표 메뉴 "정렬 + 지난달 숨기기 + 오늘로 이동"과 같은 동작, 커서 이동만 제외)
+    # 정렬이 실패해도 데이터 추가는 이미 끝났으므로 업로드 자체는 실패 처리하지 않음.
+    try:
+        organize_sheet(spreadsheet, ws)
+    except Exception as ex:
+        print(f"   ⚠️ 자동 정렬/숨기기 실패 (데이터 추가는 정상 완료): {ex}")
+
+
+# ───────────── 2026-12-08 추가: 업로드 후 자동 정렬 + 지난달 숨기기 ─────────────
+KST = pytz.timezone("Asia/Seoul")
+DATA_FIRST_ROW = 4          # 3행 = 머리글, 4행부터 데이터
+NO_DATE_KEY = 99999999 * 10000  # 날짜 없는 행은 맨 아래로
+
+
+def _date_num(text: str):
+    """'2026/09/30', '2026-09-30', '2026.9.30' → 20260930 (못 읽으면 None)"""
+    m = re.search(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})", text or "")
+    if not m:
+        return None
+    return int(m.group(1)) * 10000 + int(m.group(2)) * 100 + int(m.group(3))
+
+
+def _minutes(text: str) -> int:
+    """'22:30', '0:30', '오후 10:30' → 분 단위 (못 읽으면 0)"""
+    s = text or ""
+    m = re.search(r"(\d{1,2}):(\d{2})", s)
+    if not m:
+        return 0
+    h = int(m.group(1))
+    if re.search(r"오후|PM", s, re.I) and h < 12:
+        h += 12
+    if re.search(r"오전|AM", s, re.I) and h == 12:
+        h = 0
+    return h * 60 + int(m.group(2))
+
+
+def _sort_key(row) -> int:
+    d = _date_num(row[1] if len(row) > 1 else "")   # B열 날짜
+    if d is None:
+        return NO_DATE_KEY
+    return d * 10000 + _minutes(row[3] if len(row) > 3 else "")  # D열 시간
+
+
+def organize_sheet(spreadsheet, ws):
+    """경제발표 시트를 날짜·시간 순으로 정렬하고, 이번 달 1일 이전 행은 숨긴다."""
+    values = ws.get_all_values()  # 화면에 보이는 값 그대로 (날짜/시간 형식 상관없이 읽힘)
+
+    # B열 기준 실제 데이터 마지막 행
+    last = 0
+    for i in range(len(values) - 1, DATA_FIRST_ROW - 2, -1):
+        row = values[i]
+        if len(row) > 1 and row[1].strip():
+            last = i + 1
+            break
+    if last < DATA_FIRST_ROW:
+        return
+
+    keys = [[_sort_key(r)] for r in values[DATA_FIRST_ROW - 1:last]]
+    sid = ws.id
+
+    # 1) 정렬: G열 오른쪽에 임시 열(H) 끼워 넣기 → 정렬 키 기록 → B:H 정렬(행 색칠도 같이 이동) → 임시 열 삭제
+    spreadsheet.batch_update({"requests": [{"insertDimension": {
+        "range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": 7, "endIndex": 8},
+        "inheritFromBefore": False}}]})
+    try:
+        ws.update(f"H{DATA_FIRST_ROW}:H{last}", keys, value_input_option="RAW")
+        spreadsheet.batch_update({"requests": [{"sortRange": {
+            "range": {"sheetId": sid,
+                      "startRowIndex": DATA_FIRST_ROW - 1, "endRowIndex": last,
+                      "startColumnIndex": 1, "endColumnIndex": 8},
+            "sortSpecs": [{"dimensionIndex": 7, "sortOrder": "ASCENDING"}]}}]})
+    finally:
+        spreadsheet.batch_update({"requests": [{"deleteDimension": {
+            "range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": 7, "endIndex": 8}}}]})
+    print(f"   🔃 {DATA_FIRST_ROW}행 ~ {last}행 날짜·시간 순 정렬 완료")
+
+    # 2) 숨기기: 먼저 전부 보이게 한 뒤, 이번 달 1일 이전 행만 숨김 (달이 바뀌어도 다시 계산됨)
+    month_start_key = int(datetime.now(KST).strftime("%Y%m") + "01") * 10000
+    hide_count = sum(1 for k in keys if k[0] < month_start_key)
+    requests = [{"updateDimensionProperties": {
+        "range": {"sheetId": sid, "dimension": "ROWS",
+                  "startIndex": DATA_FIRST_ROW - 1, "endIndex": last},
+        "properties": {"hiddenByUser": False}, "fields": "hiddenByUser"}}]
+    if hide_count > 0:
+        requests.append({"updateDimensionProperties": {
+            "range": {"sheetId": sid, "dimension": "ROWS",
+                      "startIndex": DATA_FIRST_ROW - 1,
+                      "endIndex": DATA_FIRST_ROW - 1 + hide_count},
+            "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
+    spreadsheet.batch_update({"requests": requests})
+    print(f"   🙈 이번 달 이전 {hide_count}행 숨김 ({DATA_FIRST_ROW}행 ~ {DATA_FIRST_ROW + hide_count - 1}행)")
 
 
 if __name__ == "__main__":
